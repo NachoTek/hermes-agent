@@ -91,7 +91,10 @@ def compose_multimodal_context_part(
 
 
 def compose_user_api_content(
-    content: Any, ext_prefetch_cache: str, plugin_user_context: str
+    content: Any,
+    ext_prefetch_cache: str,
+    plugin_user_context: str,
+    triggered_skill_context: str = "",
 ) -> Optional[str]:
     """Compose the API-bound content of the current turn's string user message.
 
@@ -101,6 +104,10 @@ def compose_user_api_content(
     if not isinstance(content, str):
         return None
     injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+    # Fork (#23963): triggered-skill context rides the same injection block as
+    # memory/plugin context (cache-safe single sidecar, no parallel channel).
+    if triggered_skill_context:
+        injection = (injection + "\n\n" + triggered_skill_context) if injection else triggered_skill_context
     return None if injection is None else content + "\n\n" + injection
 
 
@@ -884,6 +891,7 @@ def _memory_turn_start_and_prefetch(
 def _stamp_api_content_sidecar(
     agent: Any, messages: List[Any], current_turn_user_idx: int, ext_prefetch_cache: str,
     plugin_user_context: str, *, preflight_compressed: bool,
+    triggered_skill_context: str = "",
 ) -> None:
     """api_content sidecar — persist what you send: injected context lives only in the
     API copy, so stamp the exact sent bytes on the live dict for replay."""
@@ -893,7 +901,8 @@ def _stamp_api_content_sidecar(
     # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
     durable_content, _api_content = durable_user_row_content(
         agent, _turn_user_msg, live_content,
-        compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
+        compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context,
+                                 triggered_skill_context=triggered_skill_context),
     )
     if _api_content is None or _api_content == durable_content:
         return
@@ -1123,6 +1132,36 @@ def build_turn_context(
     _bind_interrupt_scope(agent, ra)
     ext_prefetch_cache = _memory_turn_start_and_prefetch(agent, original_user_message, turn_author)
 
+    # ── Trigger-based skill auto-loading (fork, #23963) ────────────────
+    # Evaluate skill trigger patterns against the user message text.
+    # Reuses canonical filtering from prompt_builder — no parallel scanner.
+    # Injected via the api_content sidecar (same cache-safe path as memory).
+    triggered_skill_context = ""
+    try:
+        if isinstance(user_message, str) and user_message.strip():
+            from agent.skill_trigger_loader import (
+                format_triggered_skill_content,
+                get_triggered_skills,
+            )
+            from agent.prompt_builder import get_visible_skill_entries
+
+            _entries = get_visible_skill_entries()
+            if _entries:
+                _matched = get_triggered_skills(user_message, _entries)
+                if _matched:
+                    blocks = [
+                        format_triggered_skill_content(e) for e in _matched
+                    ]
+                    blocks = [b for b in blocks if b]
+                    if blocks:
+                        triggered_skill_context = (
+                            "\n\n[Triggered skills for this request:]\n\n"
+                            + "\n\n".join(blocks)
+                        )
+    except Exception:
+        logger.debug("Skill trigger evaluation failed", exc_info=True)
+
+
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
     # no-op once titled; it ensures the session row itself.
@@ -1139,6 +1178,7 @@ def build_turn_context(
             _stamp_api_content_sidecar(
                 agent, messages, current_turn_user_idx, ext_prefetch_cache,
                 plugin_user_context, preflight_compressed=compaction.compressed,
+                triggered_skill_context=triggered_skill_context,
             )
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
